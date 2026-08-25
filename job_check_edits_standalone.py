@@ -2131,9 +2131,17 @@ class ServiceGoogleSheet:
                             [nm_id for nm_id, _ in successful_qty_updates],
                         )
                     else:
-                        await CurrentStocksQuantityTable(db=db).upsert_fbs_quantity(
+                        missing_fbs_article_ids = await CurrentStocksQuantityTable(
+                            db=db
+                        ).update_fbs_quantity(
                             successful_qty_updates
                         )
+                        if missing_fbs_article_ids:
+                            logger.warning(
+                                "Остатки ФБС не записаны: в current_stocks_quantity "
+                                "не найдены записи для article_id={}",
+                                missing_fbs_article_ids,
+                            )
                 if qty_nm_ids:
                     account_updates.extend(qty_nm_ids)
 

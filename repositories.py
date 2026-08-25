@@ -93,24 +93,28 @@ class CurrentStocksQuantityTable:
     def __init__(self, db):
         self.db = db
 
-    async def upsert_fbs_quantity(self, data):
-        """Persist successfully accepted FBS stock edits by article and type."""
+    async def update_fbs_quantity(self, data):
+        """Обновить остатки ФБС и вернуть артикулы, для которых записи не найдены."""
+        if not data:
+            return []
+
+        article_ids, quantities = zip(*data)
         query = """
-        WITH updated AS (
-            UPDATE current_stocks_quantity
-            SET quantity = $2::int4,
-                updated_data_time = CURRENT_TIMESTAMP
-            WHERE article_id = $1::int4
-              AND quantity_type = 'ФБС'
-            RETURNING id
-        )
-        INSERT INTO current_stocks_quantity (
-            article_id, quantity_type, quantity, updated_data_time
-        )
-        SELECT $1::int4, 'ФБС', $2::int4, CURRENT_TIMESTAMP
-        WHERE NOT EXISTS (SELECT 1 FROM updated);
+        UPDATE current_stocks_quantity AS stocks
+        SET quantity = updates.quantity,
+            updated_data_time = CURRENT_TIMESTAMP
+        FROM unnest($1::int4[], $2::int4[]) AS updates(article_id, quantity)
+        WHERE stocks.article_id = updates.article_id
+          AND stocks.quantity_type = 'ФБС'
+        RETURNING stocks.article_id;
         """
-        await self.db.executemany(query, data)
+        updated_rows = await self.db.fetch(query, list(article_ids), list(quantities))
+        updated_article_ids = {row["article_id"] for row in updated_rows}
+        return [
+            article_id
+            for article_id in article_ids
+            if article_id not in updated_article_ids
+        ]
 
 
 class CostPriceTable:
