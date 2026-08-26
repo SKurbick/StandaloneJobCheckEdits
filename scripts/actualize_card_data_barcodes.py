@@ -24,6 +24,7 @@ SELECT_CARDS = """
 SELECT a.nm_id, a.account, cd.barcode
 FROM article AS a
 JOIN card_data AS cd ON cd.article_id = a.nm_id
+WHERE cd.barcode IS NULL
 ORDER BY a.account, a.nm_id;
 """
 
@@ -33,7 +34,7 @@ SET barcode = data.barcode,
     last_update_time = data.updated_at
 FROM UNNEST($1::bigint[], $2::text[], $3::timestamp[]) AS data(article_id, barcode, updated_at)
 WHERE card_data.article_id = data.article_id
-  AND card_data.barcode IS DISTINCT FROM data.barcode;
+  AND card_data.barcode IS NULL;
 """
 
 
