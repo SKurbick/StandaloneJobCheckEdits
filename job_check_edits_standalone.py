@@ -1059,7 +1059,7 @@ class ListOfCardsContent:
                             "Текущая\nШирина (см)": card["dimensions"]["width"],
                             "Текущая\nВысота (см)": card["dimensions"]["height"],
                             "Предмет": card["subjectName"],
-                            "Баркод": card["sizes"][0]["skus"][-1],
+                            "Баркод": card["sizes"][0]["skus"][0],
                             "wild": process_string(card["vendorCode"]),
                             "vendor_code": card["vendorCode"],
                             "account": account
@@ -1183,7 +1183,7 @@ class ListOfCardsContent:
                                         "width": card["dimensions"]["width"],
                                         "height": card["dimensions"]["height"],
                                         "subject_name": card["subjectName"],
-                                        "barcode": card["sizes"][0]["skus"][-1],
+                                        "barcode": card["sizes"][0]["skus"][0],
                                         "local_vendor_code": process_local_vendor_code(card["vendorCode"]),
                                         "vendor_code": card["vendorCode"],
                                         "account": account,
