@@ -275,9 +275,11 @@ class ListOfCardsContent(_WBClient):
                                 "vendor_code": card["vendorCode"],
                                 "account": account,
                                 "skus": card["sizes"][0]["skus"],
+                                "chrt_id": card["sizes"][0]["chrtID"],
+                                "sizes": card["sizes"],
                             }
                             photo = "НЕТ"
-                            if "photos" in card:
+                            if card.get("photos"):
                                 photo = card["photos"][0]["tm"]
                             card_result_for_match[card["nmID"]].update({
                                 "photo_link": photo,
@@ -517,9 +519,11 @@ class ListOfGoodsPricesAndDiscounts(_WBClient):
     async def add_new_price_and_discount_async(self, data: list, step=1000):
         aiohttp = _require_aiohttp()
         url = self.post_url
+        results = {}
         for start in range(0, len(data), step):
             batch_data = data[start: start + step]
-            for _ in range(10):
+            failure = "WB не подтвердил приём задания"
+            for attempt in range(3):
                 try:
                     async with self._limited("prices_write"):
                         async with self._session_scope() as session:
@@ -530,18 +534,26 @@ class ListOfGoodsPricesAndDiscounts(_WBClient):
                     self._info(f"price and discount edit result: {response_result}")
                     await asyncio.sleep(2)
                     if (
-                        status in (200, 208)
+                        (status in (200, 208) and not response_result.get("error"))
                         or response_result.get("errorText") in (
                             "Task already exists",
-                            "No goods for process",
+                            "This task already exists",
                             "The specified prices and discounts are already set",
                             "Specified prices and discounts are already set",
                         )
                     ):
+                        failure = None
                         break
-                except aiohttp.ClientError as e:
-                    self._error(f"price and discount edit error: {e}")
-                    await asyncio.sleep(63)
+                    failure = f"HTTP {status}: {response_result.get('errorText', 'запрос отклонён')}"
+                    if status != 429 and status < 500:
+                        break
+                except _aiohttp_transient_errors(aiohttp) as e:
+                    failure = f"{type(e).__name__}: {e!r}"
+                    self._error(f"price and discount edit error: {failure}")
+                if attempt < 2:
+                    await asyncio.sleep(10 * (attempt + 1))
+            results.update({item['nmID']: failure for item in batch_data})
+        return results
 
 
 class CommissionTariffs(_WBClient):

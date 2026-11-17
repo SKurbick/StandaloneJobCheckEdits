@@ -1,5 +1,7 @@
 import importlib.util
 import unittest
+from unittest.mock import patch
+from article_state import ARTICLE_STATE_MESSAGES, ArticleState
 
 
 class FakeSheet:
@@ -11,6 +13,93 @@ class FakeSheet:
 
 
 class GoogleSheetHelpersTest(unittest.IsolatedAsyncioTestCase):
+    def test_permanent_messages_include_each_original_value(self):
+        headers = ['Артикул', 'ЛК', 'Установить новую цену', 'Установить новую скидку %', 'Новый остаток']
+        original = {'price':'1000', 'discount':'0', 'qty':'500'}
+
+        class RecordsSheet:
+            def get_all_records(self, **kwargs):
+                return [dict(zip(headers, [123, 'Вектор2', '1000', '0', '500']))]
+
+        for state in (ArticleState.IN_TRASH, ArticleState.NOT_FOUND):
+            with self.subTest(state=state):
+                gs = object.__new__(self.GoogleSheet)
+                gs.sheet = RecordsSheet()
+                reason = ARTICLE_STATE_MESSAGES[state]
+                with patch('google_sheet.safe_batch_update') as write:
+                    gs.update_rows({'123':{'Артикул':123, 'account':'Вектор2'}},
+                        edit_column_messages={field:{('Вектор2','123'):{'message':reason, 'value':value}}
+                                              for field,value in original.items()})
+                messages = {u['range']:u['values'][0][0] for u in write.call_args.kwargs['updates']}
+                self.assertEqual(messages['C2'], reason + '; было: 1000')
+                self.assertEqual(messages['D2'], reason + '; было: 0')
+                self.assertEqual(messages['E2'], reason + '; было: 500')
+
+    def test_permanent_message_does_not_replace_newer_command(self):
+        class RecordsSheet:
+            def get_all_records(self, **kwargs):
+                return [{'Артикул':123, 'ЛК':'Вектор2', 'Новый остаток':'600'}]
+
+        gs = object.__new__(self.GoogleSheet)
+        gs.sheet = RecordsSheet()
+        with patch('google_sheet.safe_batch_update') as write:
+            gs.update_rows({'123':{'Артикул':123, 'account':'Вектор2'}},
+                edit_column_messages={'qty':{('Вектор2','123'):{
+                    'message':ARTICLE_STATE_MESSAGES[ArticleState.NOT_FOUND], 'value':'500'}}})
+        self.assertFalse(any(u['range'] == 'C2' for u in write.call_args.kwargs['updates']))
+
+    async def test_diagnostics_cannot_replace_numeric_commands_and_next_read_sees_them(self):
+        headers = ['Артикул', 'ЛК', 'Цена на WB без скидки', 'Скидка %',
+                   'Установить новую цену', 'Установить новую скидку %', 'Новый остаток',
+                   'ФБС', 'Чистая прибыль 1ед.']
+        values = [headers, ['123', 'Вектор2', '900', '10', '1000', '0', '0', '500', '12,50']]
+
+        class RecordsSheet(FakeSheet):
+            def get_all_records(self, **kwargs):
+                row = dict(zip(headers, self._values[1]))
+                row['Артикул'] = int(row['Артикул'])
+                return [row]
+
+        gs = object.__new__(self.GoogleSheet)
+        gs.sheet = RecordsSheet(values)
+        error = 'ВРЕМЕННАЯ ОШИБКА: WB HTTP 429'
+        with patch('google_sheet.safe_batch_update') as write:
+            gs.update_rows({'123': {
+                'Артикул':123, 'account':'Вектор2', 'ФБС':500,
+                'Установить новую цену':error, 'Установить новую скидку %':error,
+                'Новый остаток':error,
+            }}, edit_column_clean={'price_discount':set(), 'qty':set()},
+                edit_column_messages={field:{('Вектор2', '123'):error} for field in ('price', 'discount', 'qty')})
+        updates = write.call_args.kwargs['updates']
+        self.assertFalse(any(u['range'] in {'E2', 'F2', 'G2'} for u in updates))
+        self.assertFalse(any(u['values'] == [[error]] for u in updates))
+        edits = await gs.get_edit_data({'123':{'vendor_code':'wild123'}},
+            {'Цены/Скидки':1, 'Остаток':1}, {123:999})
+        self.assertEqual(edits['nm_ids_edit_data']['Вектор2']['123']['price_discount'], {
+            'Установить новую цену':'1000', 'Установить новую скидку %':'0'})
+        self.assertEqual(edits['qty_edit_data']['Вектор2']['stocks'], [{'chrtId':999, 'amount':0}])
+
+    def test_fractional_profit_allows_edit_but_empty_profit_does_not(self):
+        for profit, allowed in [('12,50', True), ('-0.25', True), ('1\u00a0234,56 ₽', True), ('', False)]:
+            row = {'Чистая прибыль 1ед.': profit, 'Установить новую цену': '100',
+                   'Установить новую скидку %': '50'}
+            result = self.GoogleSheet.get_article_dict({'Цены/Скидки': 1}, row, {'vendor_code': 'wild1'})
+            self.assertEqual('price_discount' in result, allowed)
+
+    def test_discovers_only_pending_unknown_cards_and_missing_chrt_ids(self):
+        gs = object.__new__(self.GoogleSheet)
+        gs.sheet = FakeSheet([
+            ['Артикул', 'ЛК', 'Установить новую цену', 'Установить новую скидку %', 'Новый остаток'],
+            ['2177895320', ' ВЕКТОР2 ', '100', '50', '500'],
+            ['123', 'Вектор2', '', '', '0'],
+            ['456', 'Вектор2', '', '', ''],
+            ['789', 'Вектор2', '', '50', ''],
+        ])
+        missing = gs.get_missing_edit_articles(
+            {'123': {'vendor_code': 'old'}, '789': {'vendor_code': 'old'}},
+            {'Цены/Скидки': 1, 'Остаток': 1}, {})
+        self.assertEqual(missing, {'Вектор2': {2177895320, 123}})
+
     @classmethod
     def setUpClass(cls):
         if importlib.util.find_spec("gspread") is None or importlib.util.find_spec("pandas") is None:

@@ -1,5 +1,7 @@
 import unittest
-from unittest.mock import AsyncMock
+import asyncio
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from article_state import ArticleState
 
@@ -84,6 +86,37 @@ class ArticleStateTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(states[202], ArticleState.IN_TRASH)
         self.assertEqual(states[303], ArticleState.CHECK_FAILED)
+
+
+class PriceUploadTest(unittest.IsolatedAsyncioTestCase):
+    async def test_timeout_is_retried_and_never_reported_as_accepted(self):
+        context = MagicMock()
+        context.__aenter__ = AsyncMock(side_effect=asyncio.TimeoutError)
+        session = SimpleNamespace(post=MagicMock(return_value=context))
+        client = ListOfGoodsPricesAndDiscounts('unused', session=session)
+        with patch('wb_api.asyncio.sleep', new_callable=AsyncMock):
+            result = await client.add_new_price_and_discount_async([{'nmID': 202, 'discount': 43}])
+        self.assertIn('TimeoutError', result[202])
+        self.assertEqual(session.post.call_count, 3)
+
+    async def test_retry_can_accept_request_after_timeout(self):
+        response = SimpleNamespace(status=200, json=AsyncMock(return_value={'error': False}))
+        context = MagicMock()
+        context.__aenter__ = AsyncMock(side_effect=[asyncio.TimeoutError(), response])
+        client = ListOfGoodsPricesAndDiscounts('unused', session=SimpleNamespace(post=MagicMock(return_value=context)))
+        with patch('wb_api.asyncio.sleep', new_callable=AsyncMock):
+            self.assertEqual(await client.add_new_price_and_discount_async([{'nmID': 202, 'discount': 43}]), {202: None})
+
+    async def test_rejected_request_is_not_accepted_or_retried(self):
+        response = SimpleNamespace(status=403, json=AsyncMock(return_value={'error':True, 'errorText':'Forbidden'}))
+        context = MagicMock()
+        context.__aenter__ = AsyncMock(return_value=response)
+        session = SimpleNamespace(post=MagicMock(return_value=context))
+        client = ListOfGoodsPricesAndDiscounts('unused', session=session)
+        with patch('wb_api.asyncio.sleep', new_callable=AsyncMock):
+            result = await client.add_new_price_and_discount_async([{'nmID':202, 'discount':43}])
+        self.assertIn('403', result[202])
+        self.assertEqual(session.post.call_count, 1)
 
 
 if __name__ == "__main__":

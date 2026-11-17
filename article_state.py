@@ -11,5 +11,4 @@ class ArticleState(str, Enum):
 ARTICLE_STATE_MESSAGES = {
     ArticleState.IN_TRASH: "НЕ ВЫПОЛНЕНО: артикул находится в корзине WB",
     ArticleState.NOT_FOUND: "НЕ ВЫПОЛНЕНО: артикул не найден в кабинете WB",
-    ArticleState.CHECK_FAILED: "ВРЕМЕННАЯ ОШИБКА: не удалось проверить артикул в WB",
 }

@@ -119,7 +119,15 @@ class CardActualizationService:
 
         card_from_nm_ids_filter, goods_nm_ids, current_tariffs_data = await asyncio.gather(task1, task2, task3)
 
-        merge_json_data = merge_dicts(goods_nm_ids, card_from_nm_ids_filter)
+        # The prices client uses Sheet column names; repositories use DB fields.
+        prices_for_db = {
+            article_id: {
+                "price": prices["Цена на WB без скидки"],
+                "discount": prices["Скидка %"],
+            }
+            for article_id, prices in goods_nm_ids.items()
+        }
+        merge_json_data = merge_dicts(prices_for_db, card_from_nm_ids_filter)
 
         subject_names = set()  # итог всех полученных с карточек предметов
         for article, data in merge_json_data.items():

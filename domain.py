@@ -1,6 +1,7 @@
 """Pure domain helpers extracted from the legacy standalone job."""
 
 import re
+from decimal import Decimal, InvalidOperation
 from collections import ChainMap
 from typing import Any
 
@@ -51,6 +52,16 @@ def calculate_sum_for_logistic(for_one_liter: float, next_liters: float, length,
     return for_one_liter
 
 
+def parse_net_profit(value):
+    """Read a finite Sheet amount without rounding away its sign."""
+    text = re.sub(r"\s+", "", str(value)).replace("₽", "").replace(",", ".")
+    try:
+        amount = Decimal(text)
+    except InvalidOperation:
+        return None
+    return amount if amount.is_finite() else None
+
+
 async def validate_data(nm_ids_db_data, data: dict):
     result_valid_data = {}
     for nm_id, edit_data in data.items():
@@ -63,9 +74,10 @@ async def validate_data(nm_ids_db_data, data: dict):
             width = edit_data.get(columns.DIMENSIONS, {}).get(columns.NEW_WIDTH, "")
 
             if columns.PRICE_DISCOUNT in edit_data:
-                if str(discount).isdigit():
+                net_profit = parse_net_profit(edit_data.get(columns.NET_PROFIT, ""))
+                if net_profit is not None and str(discount).isdigit():
                     nm_ids_data.setdefault(columns.PRICE_DISCOUNT, {})["discount"] = int(discount)
-                if str(price).isdigit():
+                if net_profit is not None and str(price).isdigit():
                     nm_ids_data.setdefault(columns.PRICE_DISCOUNT, {})["price"] = int(price)
 
             if columns.DIMENSIONS in edit_data and all(str(v).isdigit() for v in (height, length, width)):
@@ -76,9 +88,7 @@ async def validate_data(nm_ids_db_data, data: dict):
             if nm_ids_data:
                 nm_ids_data["vendorCode"] = edit_data[columns.WILD]
                 if columns.PRICE_DISCOUNT in nm_ids_data:
-                    nm_ids_data["net_profit"] = int(
-                        str(edit_data[columns.NET_PROFIT]).replace(" ", "").replace("₽", "")
-                    )
+                    nm_ids_data["net_profit"] = net_profit
                 if columns.DIMENSIONS in nm_ids_data:
                     nm_ids_data["sizes"] = nm_ids_db_data[nm_id]["sizes"]
                 result_valid_data[int(nm_id)] = nm_ids_data

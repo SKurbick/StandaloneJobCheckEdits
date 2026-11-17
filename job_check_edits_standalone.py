@@ -2000,10 +2000,21 @@ class ServiceGoogleSheet:
             state_counts = {state.value: 0 for state in ArticleState}
             for nm_id, state in article_states.items():
                 state_counts[state.value] += 1
+                if state == ArticleState.CHECK_FAILED:
+                    logger.warning(
+                        "Проверка WB не выполнена; задание сохранено для повтора. account={} nm_id={}",
+                        account, nm_id)
                 message = ARTICLE_STATE_MESSAGES.get(state)
                 if message is not None:
+                    original_values = edit_data_from_table.get('requested_values', {}).get(account_key, {}).get(nm_id, {})
                     for field in requested_edits.get(nm_id, set()):
-                        account_messages[field][(normalize_account_name(account), str(nm_id))] = message
+                        payload = {'message': message}
+                        if field in original_values:
+                            payload['value'] = original_values[field]
+                        account_messages[field][(account_key, str(nm_id))] = payload
+                        logger.warning(
+                            "Задание не выполнено. account={} nm_id={} field={} value={} reason={}",
+                            account, nm_id, field, original_values.get(field), message)
             logger.info(
                 "Проверка состояний артикулов. account={} requested={} states={}",
                 account,
@@ -2038,12 +2049,19 @@ class ServiceGoogleSheet:
 
                 if price_discount_data:
                     if wb_api_factory is not None:
-                        await wb_api_price_and_discount.add_new_price_and_discount_async(price_discount_data)
+                        upload_results = await wb_api_price_and_discount.add_new_price_and_discount_async(price_discount_data)
                     else:
                         wb_api_price_and_discount.add_new_price_and_discount(price_discount_data)
-                    account_clean["price_discount"].update(item["nmID"] for item in price_discount_data)
-
-                account_updates.extend(int(nm_ids_str) for nm_ids_str in valid_data_result.keys())
+                        upload_results = None
+                    for item in price_discount_data:
+                        failure = upload_results.get(item['nmID'], "Нет подтверждения WB") if upload_results is not None else None
+                        if failure is None:
+                            account_clean['price_discount'].add(item['nmID'])
+                            account_updates.append(item['nmID'])
+                        else:
+                            logger.warning(
+                                "Цена/скидка не подтверждены; значения ячеек сохранены. account={} nm_id={} error={}",
+                                account, item['nmID'], failure)
 
             qty_edit_requested = (
                 account_key in edit_data_from_table["qty_edit_data"]
@@ -2081,6 +2099,18 @@ class ServiceGoogleSheet:
 
                 qty_stocks = [stock for stock, _ in valid_qty_pairs]
                 qty_nm_ids = [nm_id for _, nm_id in valid_qty_pairs]
+                # A rejected price command must not be followed by a stock command
+                # for the same card (in particular a new card with a zero price).
+                failed_price_ids = {
+                    item['nmID'] for item in price_discount_data
+                    if item['nmID'] not in account_clean['price_discount']
+                } if valid_data_result else set()
+                allowed_qty_pairs = [
+                    (stock, nm_id) for stock, nm_id in zip(qty_stocks, qty_nm_ids)
+                    if nm_id not in failed_price_ids
+                ]
+                qty_stocks = [stock for stock, _ in allowed_qty_pairs]
+                qty_nm_ids = [nm_id for _, nm_id in allowed_qty_pairs]
                 if not qty_stocks:
                     return account, account_updates, account_clean, account_messages
 
@@ -2138,8 +2168,8 @@ class ServiceGoogleSheet:
                         )
                         if missing_fbs_article_ids:
                             logger.warning(
-                                "Остатки ФБС не записаны: в current_stocks_quantity "
-                                "не найдены записи для article_id={}",
+                                "Подтверждённые остатки ФБС не сохранены: "
+                                "проверьте card_data и баркод для article_id={}",
                                 missing_fbs_article_ids,
                             )
                 if qty_nm_ids:
@@ -2184,9 +2214,10 @@ class ServiceGoogleSheet:
         edit_column_clean = {"price_discount": set(), "dimensions": set(), "qty": set()}
         edit_column_messages = {"price": {}, "discount": {}, "qty": {}}
         message_rows = {}
-        for account_result in account_results:
+        for (account_name, _, _), account_result in zip(accounts_data, account_results):
             if isinstance(account_result, BaseException):
-                logger.error("Ошибка обработки отдельного WB-кабинета: {}", account_result)
+                logger.error("Ошибка обработки WB-кабинета; задания сохранены. account={} error={}: {!r}",
+                             account_name, type(account_result).__name__, account_result)
                 continue
             account, account_updates, account_clean, account_messages = account_result
             if account_updates:
@@ -2266,6 +2297,22 @@ async def check_edits_columns(db: Database1):
                 for cd in chrt_ids:
                     # print(cd)
                     chrt_ids_by_nm_id[cd['article_id']] = cd['chrt_id']
+                missing_articles = gs_connect.get_missing_edit_articles(
+                    db_nm_ids_data, service_google_sheet, chrt_ids_by_nm_id)
+                if missing_articles:
+                    if __package__:
+                        from .services.pending_articles import PendingArticlesService
+                    else:
+                        from services.pending_articles import PendingArticlesService
+                    factory = globals().get("WB_API_FACTORY")
+                    content_factory = factory.ListOfCardsContent if factory else ListOfCardsContent
+                    await PendingArticlesService(content_factory, get_wb_tokens(), logger).ensure_registered(
+                        missing_articles, db)
+                    db_nm_ids_data = await ArticleTable(db).get_all_nm_ids()
+                    chrt_ids_by_nm_id = {
+                        row['article_id']: row['chrt_id']
+                        for row in await CardData(db=db).get_chrt_ids()
+                    }
                 edit_data_from_table = await gs_connect.get_edit_data(db_nm_ids_data, service_google_sheet, chrt_ids_by_nm_id)
                 if edit_data_from_table:
                     service_gs_table = ServiceGoogleSheet(

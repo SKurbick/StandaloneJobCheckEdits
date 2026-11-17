@@ -94,19 +94,43 @@ class CurrentStocksQuantityTable:
         self.db = db
 
     async def update_fbs_quantity(self, data):
-        """Обновить остатки ФБС и вернуть артикулы, для которых записи не найдены."""
+        """Сохранить подтверждённые WB остатки; создать отсутствующие строки ФБС.
+
+        Вернуть артикулы, для которых не удалось сохранить остаток.
+        """
         if not data:
             return []
 
-        article_ids, quantities = zip(*data)
+        article_ids, quantities = zip(*dict(data).items())
         query = """
-        UPDATE current_stocks_quantity AS stocks
-        SET quantity = updates.quantity,
-            updated_data_time = CURRENT_TIMESTAMP
-        FROM unnest($1::int4[], $2::int4[]) AS updates(article_id, quantity)
-        WHERE stocks.article_id = updates.article_id
-          AND stocks.quantity_type = 'ФБС'
-        RETURNING stocks.article_id;
+        WITH updates AS (
+            SELECT * FROM unnest($1::bigint[], $2::int4[]) AS input(article_id, quantity)
+        ), updated AS (
+            UPDATE current_stocks_quantity AS stocks
+            SET quantity = updates.quantity,
+                updated_data_time = CURRENT_TIMESTAMP
+            FROM updates
+            WHERE stocks.article_id = updates.article_id
+              AND stocks.quantity_type = 'ФБС'
+            RETURNING stocks.article_id
+        ), inserted AS (
+            INSERT INTO current_stocks_quantity
+                (article_id, barcode, quantity_type, quantity, updated_data_time)
+            SELECT updates.article_id, cd.barcode, 'ФБС', updates.quantity, CURRENT_TIMESTAMP
+            FROM updates
+            JOIN card_data cd ON cd.article_id = updates.article_id
+            WHERE cd.barcode IS NOT NULL AND cd.barcode <> ''
+              AND NOT EXISTS (
+                  SELECT 1 FROM updated WHERE updated.article_id = updates.article_id
+              )
+            ON CONFLICT (article_id, quantity_type, barcode) DO UPDATE
+            SET quantity = EXCLUDED.quantity,
+                updated_data_time = EXCLUDED.updated_data_time
+            RETURNING article_id
+        )
+        SELECT article_id FROM updated
+        UNION
+        SELECT article_id FROM inserted;
         """
         updated_rows = await self.db.fetch(query, list(article_ids), list(quantities))
         updated_article_ids = {row["article_id"] for row in updated_rows}

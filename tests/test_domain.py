@@ -1,4 +1,5 @@
 import unittest
+from decimal import Decimal
 
 import constants as columns
 from domain import (
@@ -13,6 +14,25 @@ from domain import (
 
 
 class DomainHelpersTest(unittest.IsolatedAsyncioTestCase):
+    async def test_fractional_profit_preserves_amount_and_sign(self):
+        for text, expected in [('1 234,56 ₽', '1234.56'), ('12.75', '12.75'),
+                               ('-0,25', '-0.25'), ('0,00', '0')]:
+            with self.subTest(text=text):
+                result = await validate_data({}, {'123': {
+                    columns.WILD: 'wild123', columns.NET_PROFIT: text,
+                    columns.PRICE_DISCOUNT: {columns.SET_NEW_DISCOUNT: '50'},
+                }})
+                self.assertEqual(result[123]['net_profit'], Decimal(expected))
+
+    async def test_empty_or_invalid_profit_does_not_allow_price_edit(self):
+        for value in ['', ' ', 'NaN', 'Infinity', 'нет']:
+            with self.subTest(value=value):
+                result = await validate_data({}, {'123': {
+                    columns.WILD: 'wild123', columns.NET_PROFIT: value,
+                    columns.PRICE_DISCOUNT: {columns.SET_NEW_PRICE: '100'},
+                }})
+                self.assertEqual(result, {})
+
     def test_column_index_to_letter(self):
         self.assertEqual(column_index_to_letter(1), "A")
         self.assertEqual(column_index_to_letter(26), "Z")

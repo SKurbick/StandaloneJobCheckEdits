@@ -1,6 +1,7 @@
 import asyncio
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 from services.card_actualization import CardActualizationService
 
@@ -93,6 +94,48 @@ class FakeUnitEconomicsTable:
 
 
 class CardActualizationServiceTest(unittest.IsolatedAsyncioTestCase):
+    async def test_wb_prices_reach_both_repositories_including_zero_values(self):
+        expected = {123: (3028, 50), 124: (1000, 0), 125: (0, 0)}
+        cards = {
+            article_id: {
+                "account": "Wild1",
+                "local_vendor_code": "wild1",
+                "vendor_code": f"vendor{article_id}",
+                "subject_name": "subject",
+                "length": 10,
+                "width": 10,
+                "height": 10,
+            }
+            for article_id in expected
+        }
+        prices = {
+            article_id: {"Цена на WB без скидки": price, "Скидка %": discount}
+            for article_id, (price, discount) in expected.items()
+        }
+        factory = SimpleNamespace(
+            ListOfCardsContent=lambda **kw: SimpleNamespace(
+                get_list_of_cards_async=AsyncMock(return_value=cards)),
+            ListOfGoodsPricesAndDiscounts=lambda **kw: SimpleNamespace(
+                get_log_for_nm_ids_async=AsyncMock(return_value=prices)),
+            CommissionTariffs=lambda **kw: SimpleNamespace(
+                get_tariffs_box_from_marketplace_async=AsyncMock(return_value={
+                    "boxDeliveryBase": "50", "boxDeliveryLiter": "10"}),
+                get_commission_on_subject_async=AsyncMock(return_value={"subject": 15})),
+        )
+        service = CardActualizationService(FakeTokenProvider(), factory, FakeLogger())
+        with (
+            patch("services.card_actualization.CostPriceTable", FakeCostPriceTable),
+            patch("services.card_actualization.ArticleTable", FakeArticleTable),
+            patch("services.card_actualization.CardData", FakeCardData),
+            patch("services.card_actualization.UnitEconomicsTable", FakeUnitEconomicsTable),
+        ):
+            await service.actualize_card_data_in_db({"Wild1": set(expected)}, db=FakeDB())
+
+        self.assertEqual(
+            {row[0]: (row[8], row[3]) for row in FakeCardData.updated}, expected)
+        self.assertEqual(
+            {row[0]: (row[4], row[2]) for row in FakeUnitEconomicsTable.updated}, expected)
+
     async def test_actualize_card_data_uses_provided_db_context(self):
         service = CardActualizationService(
             token_provider=FakeTokenProvider(),

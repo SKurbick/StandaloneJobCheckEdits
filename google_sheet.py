@@ -11,10 +11,12 @@ from loguru import logger
 
 try:
     from .account_names import normalize_account_name
-    from .domain import column_index_to_letter
+    from .article_state import ARTICLE_STATE_MESSAGES
+    from .domain import column_index_to_letter, parse_net_profit
 except ImportError:
     from account_names import normalize_account_name
-    from domain import column_index_to_letter
+    from article_state import ARTICLE_STATE_MESSAGES
+    from domain import column_index_to_letter, parse_net_profit
 
 
 def safe_batch_update(
@@ -448,13 +450,20 @@ class GoogleSheet:
             rule = clean_rules.get(column, False)
             return rule if isinstance(rule, bool) else str(article) in rule
 
-        def message_for(column, article, account=None):
-            messages = (edit_column_messages or {}).get(column, {})
-            if account:
-                compound_key = (normalize_account_name(account), str(article))
-                if compound_key in messages:
-                    return messages[compound_key]
-            return messages.get(str(article), messages.get(article))
+        def permanent_message_for(field, article, account, current):
+            messages = (edit_column_messages or {}).get(field, {})
+            key = (normalize_account_name(account), str(article)) if account else None
+            entry = messages.get(key, messages.get(str(article), messages.get(article)))
+            reason = entry.get('message') if isinstance(entry, dict) else entry
+            # Only confirmed trash/not-found states may replace a command.
+            if reason not in ARTICLE_STATE_MESSAGES.values():
+                return None
+            original = entry.get('value', current) if isinstance(entry, dict) else current
+            if str(current) != str(original) or not str(current).isdigit():
+                logger.warning("Сообщение WB не записано: значение ячейки изменилось. article={} field={}",
+                               article, field)
+                return None
+            return f"{reason}; было: {original}"
 
         def matching_rows_for(row):
             matching = df[df["Артикул"] == row["Артикул"]]
@@ -465,7 +474,11 @@ class GoogleSheet:
                 ]
             return matching.index
 
-        json_df = json_df.drop(["vendor_code"], axis=1, errors="ignore")
+        input_columns = [
+            'Установить новую цену', 'Установить новую скидку %', 'Новый остаток',
+            'Новая\nДлина (см)', 'Новая\nШирина (см)', 'Новая\nВысота (см)',
+        ]
+        json_df = json_df.drop(["vendor_code", *input_columns], axis=1, errors="ignore")
         # Преобразуем все значения в json_df в типы данных, которые могут быть сериализованы в JSON
         json_df = json_df.astype(object).where(pd.notnull(json_df), None)
         # Обновите данные в основном DataFrame на основе "Артикул"
@@ -490,15 +503,6 @@ class GoogleSheet:
 
                     if should_clean("qty", row["Артикул"]):
                         df.at[idx, 'Новый остаток'] = ""
-
-                    for message_key, sheet_column in (
-                        ("price", "Установить новую цену"),
-                        ("discount", "Установить новую скидку %"),
-                        ("qty", "Новый остаток"),
-                    ):
-                        message = message_for(message_key, row["Артикул"], row.get("account"))
-                        if message is not None:
-                            df.at[idx, sheet_column] = message
 
         # Обновите Google Таблицу только для измененных строк
         updates = []
@@ -528,19 +532,18 @@ class GoogleSheet:
                     if should_clean("qty", row["Артикул"]):
                         updates.append({'range': f'AF{row_number}', 'values': [['']]})
 
-                for message_key, sheet_column in (
-                    ("price", "Установить новую цену"),
-                    ("discount", "Установить новую скидку %"),
-                    ("qty", "Новый остаток"),
+                for field, column in (
+                    ('price', 'Установить новую цену'),
+                    ('discount', 'Установить новую скидку %'),
+                    ('qty', 'Новый остаток'),
                 ):
-                    message = message_for(message_key, row["Артикул"], row.get("account"))
+                    if column not in headers:
+                        continue
+                    message = permanent_message_for(
+                        field, row['Артикул'], row.get('account'), df.at[idx, column])
                     if message is not None:
-                        column_index = headers.index(sheet_column) + 1
-                        column_letter = column_index_to_letter(column_index)
-                        updates.append({
-                            'range': f'{column_letter}{row_number}',
-                            'values': [[message]],
-                        })
+                        letter = column_index_to_letter(headers.index(column) + 1)
+                        updates.append({'range': f'{letter}{row_number}', 'values': [[message]]})
 
         # pprint(updates)
         # self.sheet.batch_update(updates)
@@ -558,8 +561,7 @@ class GoogleSheet:
     def get_article_dict(service_google_sheet, row, row_article):
         article_dict = {'wild': row_article["vendor_code"],
                         'Чистая прибыль 1ед.': row['Чистая прибыль 1ед.'].replace('\xa0', '')}
-        if service_google_sheet["Цены/Скидки"] and str(row['Чистая прибыль 1ед.'].replace('\xa0', '')).lstrip(
-                '-').isdigit():
+        if service_google_sheet["Цены/Скидки"] and parse_net_profit(row['Чистая прибыль 1ед.']) is not None:
             article_dict["price_discount"] = \
                 {'Установить новую цену': row['Установить новую цену'].replace('\xa0', ''),
                  'Установить новую скидку %': row['Установить новую скидку %'].replace('\xa0', '')}
@@ -593,6 +595,28 @@ class GoogleSheet:
                 # nm_id нам будет нужен для функции обновления данных почему в список?
                 result_qty_edit_data[account]["nm_ids"].append(article_id)
 
+    def get_missing_edit_articles(self, db_nm_ids_data, statuses, chrt_ids):
+        values = self.sheet.get_all_values()
+        if not values:
+            return {}
+        missing = {}
+        for values_row in values[1:]:
+            row = dict(zip(values[0], values_row))
+            article = row.get('Артикул', '')
+            account = normalize_account_name(row.get('ЛК', ''))
+            if not article.isdigit() or not account:
+                continue
+            price_requested = statuses['Цены/Скидки'] and any(
+                row.get(field, '').replace('\xa0', '').isdigit()
+                for field in ('Установить новую цену', 'Установить новую скидку %'))
+            qty_requested = statuses['Остаток'] and row.get('Новый остаток', '').replace('\xa0', '').isdigit()
+            if not (price_requested or qty_requested):
+                continue
+            if (article not in db_nm_ids_data or not db_nm_ids_data[article].get('vendor_code')
+                    or (qty_requested and not chrt_ids.get(int(article)))):
+                missing.setdefault(account, set()).add(int(article))
+        return missing
+
     async def get_edit_data(self, db_nm_ids_data, service_google_sheet, chrt_ids_by_nm_id):
         """
         Получает данные с запросом на изменение с таблицы
@@ -604,6 +628,7 @@ class GoogleSheet:
         result_nm_ids_data = {}
         result_qty_edit_data = {}
         requested_edits = {}
+        requested_values = {}
         for index, row in df.iterrows():
             article = row['Артикул']
             account = normalize_account_name(row['ЛК'])
@@ -624,6 +649,12 @@ class GoogleSheet:
                 requested_fields.add("qty")
             if requested_fields:
                 requested_edits.setdefault(account, {})[int(article)] = requested_fields
+                field_columns = {'price':'Установить новую цену',
+                                 'discount':'Установить новую скидку %', 'qty':'Новый остаток'}
+                requested_values.setdefault(account, {})[int(article)] = {
+                    field: row[field_columns[field]].replace('\xa0', '')
+                    for field in requested_fields
+                }
             self.update_result_qty_edit_data(service_google_sheet, result_qty_edit_data, account, row, chrt_ids_by_nm_id)
             if account not in result_nm_ids_data:
                 result_nm_ids_data[account] = {}
@@ -633,6 +664,7 @@ class GoogleSheet:
             "nm_ids_edit_data": result_nm_ids_data,
             "qty_edit_data": result_qty_edit_data,
             "requested_edits": requested_edits,
+            "requested_values": requested_values,
         }
 
     def create_lk_articles_list(self):
