@@ -1677,7 +1677,7 @@ class ServiceGoogleSheet:
             "Цена на WB без скидки": self.__validate_value(data["price"], float),
             "Рейтинг": self.__validate_value(data["rating"], float),
             "wild": self.__validate_value(data["local_vendor_code"], str),
-            "Фото": self.__validate_value(data["photo_link"], str),
+            "Фото": data["photo_link"],
             "ВЕС": self.__validate_value(data["weight_brutto"], float),
         }
 
@@ -1715,10 +1715,21 @@ class ServiceGoogleSheet:
         return successful_results
 
     @staticmethod
+    def _photo_link_for_table(photo_link):
+        if not isinstance(photo_link, str) or not photo_link.strip():
+            return None
+        photo_link = photo_link.strip()
+        if photo_link.lower() == "нет":
+            return "Нет"
+        if not photo_link.startswith(("https://", "http://")):
+            return None
+        return photo_link
+
+    @staticmethod
     def _get_photos_and_filter_empty_value(article_id_to_update: List[Dict[str, Any]]) -> Tuple[
         Dict[str, Any], Dict[str, Any]]:
         """
-        Извлекает ссылки на фотографии товаров и удаляет пустые значения из данных.
+        Выделяет ссылки для ФОТО и отдельной колонки основного листа, удаляет None.
         Аргументы:
             article_id_to_update (list): Список словарей с данными о товарах
         Возвращает:
@@ -1727,7 +1738,12 @@ class ServiceGoogleSheet:
                 - данные о фотографиях - список словарей, содержащих только артикулы и ссылки на фото
         """
         logger.info("Извлечение ссылок на фотографии товаров")
-        photos = [{k: {"Фото": v.pop('Фото')} for k, v in data.items()} for data in article_id_to_update]
+        photos = {}
+        for data in article_id_to_update:
+            for article_id, values in data.items():
+                photo_link = values.pop("Фото", None)
+                photos[article_id] = {"Фото": photo_link}
+                values["ссылка на фото артикула"] = ServiceGoogleSheet._photo_link_for_table(photo_link)
         logger.info("Удаление пустых значений")
         for items in article_id_to_update:
             for k, v in items.items():
@@ -1735,7 +1751,6 @@ class ServiceGoogleSheet:
                     if value is None:
                         items[k].pop(key)
         article_id_to_update = {k: v for d in article_id_to_update for k, v in d.items()}
-        photos = {k: v for d in photos for k, v in d.items()}
         return article_id_to_update, photos
 
     async def add_actually_data_to_table(self, db: Database1):

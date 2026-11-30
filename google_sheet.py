@@ -301,6 +301,9 @@ class GoogleSheet:
             # Находим индекс колонки wild
             wild_col_idx = None
             for idx, header in enumerate(headers):
+                if sheet_header == header.lower():
+                    wild_col_idx = idx
+                    break
                 if sheet_header in header.lower():
                     wild_col_idx = idx
 
@@ -322,88 +325,45 @@ class GoogleSheet:
                 logger.error("Целевые заголовки не найдены в таблице")
                 return
 
-            # Сортируем индексы и проверяем, что они идут подряд
+            # Объединяем соседние целевые колонки, не затрагивая промежутки.
             target_indices.sort()
-            is_consecutive = all(target_indices[i] + 1 == target_indices[i + 1]
-                                 for i in range(len(target_indices) - 1))
+            column_groups = []
+            for col_idx in target_indices:
+                if column_groups and col_idx == column_groups[-1][-1] + 1:
+                    column_groups[-1].append(col_idx)
+                else:
+                    column_groups.append([col_idx])
 
-            # Получаем все данные таблицы
-            all_data = self.sheet.get_all_values()
-
-            # Создаем матрицу для обновления (строки x колонки)
+            # Формулы нужны для сохранения ячеек, для которых нет новых данных.
+            all_data = self.sheet.get_all_values(value_render_option='FORMULA')
+            if len(all_data) < 2:
+                return
             updates = []
-
-            if is_consecutive and len(target_indices) > 1:
-                # ОПТИМИЗАЦИЯ: обновляем целым диапазоном столбцов
-                start_col = target_indices[0]
-                end_col = target_indices[-1]
-
-                # ПРАВИЛЬНО формируем диапазон: "AX2:BA5886"
-                start_col_letter = self.get_column_letter(start_col + 1)
-                end_col_letter = self.get_column_letter(end_col + 1)
+            for group in column_groups:
+                start_col_letter = self.get_column_letter(group[0] + 1)
+                end_col_letter = self.get_column_letter(group[-1] + 1)
                 update_range = f"{start_col_letter}2:{end_col_letter}{len(all_data)}"
-
                 logger.info(f"Обновляем диапазон: {update_range}")
-
-                # Создаем матрицу обновлений
-                update_matrix = [['' for _ in range(len(target_indices))] for _ in range(len(all_data) - 1)]
-
-                # Заполняем матрицу данными
-                for row_idx in range(1, len(all_data)):
-                    row = all_data[row_idx]
-                    if len(row) > wild_col_idx:
-                        current_wild = row[wild_col_idx]
-                        if current_wild in data_dict:
-                            wild_data = data_dict[current_wild]
-                            for i, col_idx in enumerate(target_indices):
-                                header = headers[col_idx]
-                                if header in wild_data:
-                                    update_matrix[row_idx - 1][i] = wild_data[header]
-                                else:
-                                    # Сохраняем оригинальное значение если нет в словаре
-                                    update_matrix[row_idx - 1][i] = row[col_idx] if col_idx < len(row) else ''
+                update_matrix = []
+                for row in all_data[1:]:
+                    article = str(row[wild_col_idx]) if len(row) > wild_col_idx else ''
+                    new_values = data_dict.get(article, {})
+                    update_row = []
+                    for col_idx in group:
+                        header = headers[col_idx]
+                        if header in new_values:
+                            value = new_values[header]
+                            # USER_ENTERED должен сохранить ведущие нули баркода.
+                            if header == 'Баркод' and isinstance(value, str) and value:
+                                value = "'" + value
                         else:
-                            # Сохраняем оригинальные значения для строк без совпадения
-                            for i, col_idx in enumerate(target_indices):
-                                update_matrix[row_idx - 1][i] = row[col_idx] if col_idx < len(row) else ''
-                    else:
-                        # Для строк без wild данных
-                        for i, col_idx in enumerate(target_indices):
-                            update_matrix[row_idx - 1][i] = row[col_idx] if col_idx < len(row) else ''
-
+                            value = row[col_idx] if col_idx < len(row) else ''
+                        update_row.append(value)
+                    update_matrix.append(update_row)
                 updates.append({
                     'range': update_range,
                     'values': update_matrix
                 })
-            else:
-                # Если колонки не подряд, обновляем каждую колонку отдельно
-                for col_idx in target_indices:
-                    header = headers[col_idx]
-                    col_letter = self.get_column_letter(col_idx + 1)
-                    # ПРАВИЛЬНЫЙ формат: "AX2:AX5886"
-                    col_range = f"{col_letter}2:{col_letter}{len(all_data)}"
-
-                    logger.info(f"Обновляем колонку: {col_range}")
-
-                    # Подготавливаем данные для столбца
-                    column_data = []
-                    for row_idx in range(1, len(all_data)):
-                        row = all_data[row_idx]
-                        if len(row) > wild_col_idx:
-                            current_wild = row[wild_col_idx]
-                            if current_wild in data_dict and header in data_dict[current_wild]:
-                                column_data.append([data_dict[current_wild][header]])
-                            else:
-                                column_data.append([row[col_idx] if col_idx < len(row) else ''])
-                        else:
-                            column_data.append([row[col_idx] if col_idx < len(row) else ''])
-
-                    updates.append({
-                        'range': col_range,
-                        'values': column_data
-                    })
-
-            # pprint(updates)
 
             # Выполняем обновление
             if updates:

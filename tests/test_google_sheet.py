@@ -1,6 +1,6 @@
 import importlib.util
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from article_state import ARTICLE_STATE_MESSAGES, ArticleState
 
 
@@ -13,6 +13,61 @@ class FakeSheet:
 
 
 class GoogleSheetHelpersTest(unittest.IsolatedAsyncioTestCase):
+    def test_barcode_keeps_leading_zero_with_user_entered_image_formula(self):
+        gs = object.__new__(self.GoogleSheet)
+        gs.sheet = MagicMock()
+        headers = ['Артикул', 'Баркод', 'Фото']
+        gs.sheet.row_values.return_value = headers
+        gs.sheet.get_all_values.return_value = [headers, [123, 'old', 'old']]
+        formula = '=IMAGE("https://example.com/a.jpg")'
+        gs.insert_wild_data_correct({'123': {'Баркод': '04610618770026', 'Фото': formula}},
+                                    sheet_header='артикул')
+        gs.sheet.update.assert_called_once_with('B2:C2', [["'04610618770026", formula]],
+                                                value_input_option='USER_ENTERED')
+
+    def test_groups_wild_and_photo_with_other_nonadjacent_columns(self):
+        headers = ['Артикул', 'ЛК', 'wild', 'Фото', 'Название', 'Цена']
+        old_photo = '=IMAGE("https://example.com/old.jpg")'
+        new_photo = '=IMAGE("https://example.com/new.jpg")'
+        gs = object.__new__(self.GoogleSheet)
+        gs.sheet = MagicMock()
+        gs.sheet.row_values.return_value = headers
+        gs.sheet.get_all_values.return_value = [
+            headers,
+            [123, 'ЛК', 'old', old_photo, '=A2', 100],
+            [456, 'ЛК', 'keep', old_photo, '=A3', 200],
+            [789, 'ЛК', 'partial', old_photo, '=A4', 300],
+        ]
+        gs.insert_wild_data_correct({
+            '123': {'wild': 'new', 'Фото': new_photo, 'Цена': 150},
+            '789': {'wild': 'updated'},
+        }, sheet_header='артикул')
+        gs.sheet.get_all_values.assert_called_once_with(value_render_option='FORMULA')
+        calls = gs.sheet.update.call_args_list
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0].args, ('C2:D4', [
+            ['new', new_photo], ['keep', old_photo], ['updated', old_photo],
+        ]))
+        self.assertEqual(calls[1].args, ('F2:F4', [[150], [200], [300]]))
+        self.assertTrue(all(call.kwargs == {'value_input_option': 'USER_ENTERED'} for call in calls))
+
+    def test_exact_article_header_wins_over_photo_link_header(self):
+        gs = object.__new__(self.GoogleSheet)
+        gs.sheet = MagicMock()
+        headers = ['Артикул', 'Фото', 'ссылка на фото артикула']
+        gs.sheet.row_values.return_value = headers
+        gs.sheet.get_all_values.return_value = [headers, [123, 'old', 'url']]
+        gs.insert_wild_data_correct({'123': {'Фото': 'new'}}, sheet_header='артикул')
+        gs.sheet.update.assert_called_once_with('B2:B2', [['new']], value_input_option='USER_ENTERED')
+
+    def test_missing_photo_header_does_not_create_a_column(self):
+        gs = object.__new__(self.GoogleSheet)
+        gs.sheet = MagicMock()
+        gs.sheet.row_values.return_value = ['Артикул', 'wild']
+        gs.insert_wild_data_correct({'123': {'Фото': '=IMAGE("https://example.com/a.jpg")'}},
+                                    sheet_header='артикул')
+        gs.sheet.update.assert_not_called()
+
     def test_permanent_messages_include_each_original_value(self):
         headers = ['Артикул', 'ЛК', 'Установить новую цену', 'Установить новую скидку %', 'Новый остаток']
         original = {'price':'1000', 'discount':'0', 'qty':'500'}
